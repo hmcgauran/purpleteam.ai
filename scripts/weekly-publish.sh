@@ -5,25 +5,23 @@
 #
 # Cron schedule: 0 9 * * 4 (Thursday 09:00).
 #
-# What it does:
-#   1. Read PUBLISH-SCHEDULE.json and find the earliest approved post whose
-#      publishDate is today or later (the "next-up" post).
-#   2. Act on it:
-#        BUMPED       - due today: bump publishDate + frontmatter date to
-#                       today, build, commit, push, verify the live URL.
-#        SCHEDULED    - dated in the future with a real body: commit it as a
-#                       preview (body on disk, built, reviewable) but do NOT
-#                       publish it early. It publishes on its own date.
-#        STUB_PENDING - body is still the auto-generated placeholder.
-#        MINT_STUB    - queue exhausted: mint a stub for the following
-#                       Thursday so the next week is never skipped.
-#   3. After a successful publish, mint the next slot. Publishing consumes the
-#      queue, so without this the queue drains, the monitor reports MATCH
-#      forever, and weekly slots get skipped (the deadlock that skipped
-#      2026-11-19).
+# One decision, four outcomes:
+#   BUMPED       due today - bump publishDate + frontmatter date to today,
+#                build, commit, push, verify the live URL.
+#   SCHEDULED    dated in the future with a real body - commit it as a preview
+#                (on disk, built, reviewable) but do NOT publish it early. It
+#                publishes on its own date.
+#   STUB_PENDING body is still the auto-generated placeholder.
+#   MINT_STUB    queue exhausted - mint a stub for the following Thursday so
+#                the next week is never skipped.
+#
+# Publishing consumes the queue, so every publish mints the next slot. Without
+# that the queue drains, the monitor reports MATCH forever, and weekly slots get
+# skipped - the deadlock that skipped 2026-11-19.
 #
 # Contract with the cron agent: exactly one "Action: ACTION | id | date | file"
-# line on stdout. Helpers write to files, never to stdout.
+# line on stdout, plus optional PENDING_PREVIEW and NEXT_STUB lines. Helpers
+# write to files, never to stdout.
 #
 # Cron env: HOME, USER, optionally TODAY (for testing) and PURPLETEAM_HOME.
 
@@ -33,7 +31,7 @@ PROJ="${PURPLETEAM_HOME:-/Users/hughmcgauran/.openclaw/workspace/purpleteam.ai}"
 cd "$PROJ" || { echo "FAIL: could not cd to $PROJ"; exit 2; }
 
 TODAY="${TODAY:-$(date +%Y-%m-%d)}"
-export TODAY
+export TODAY PROJ
 # The next slot is the Thursday strictly after TODAY. Derive it from TODAY, not
 # from the wall clock, so a stub minted on publish day lands on the following
 # Thursday rather than colliding with the post being published.
@@ -43,6 +41,7 @@ t = datetime.date.fromisoformat(os.environ.get('TODAY') or datetime.date.today()
 d = t + datetime.timedelta((3 - t.weekday()) % 7 or 7)
 print(d.isoformat())
 " 2>/dev/null || date -v+7d +%Y-%m-%d 2>/dev/null || echo "$TODAY")"
+export NEXT_THU
 
 echo "Today: $TODAY"
 echo "Next Thursday: $NEXT_THU"
@@ -51,12 +50,19 @@ echo "Project: $PROJ"
 WORK="$(mktemp -t pt-publish-XXXXXX)"
 NEXTFILE="$(mktemp -t pt-nextstub-XXXXXX)"
 PREVIEWFILE="$(mktemp -t pt-preview-XXXXXX)"
-trap 'rm -f "$WORK" "$NEXTFILE" "$PREVIEWFILE"' EXIT
-
-export PROJ TODAY NEXT_THU NEXTFILE PREVIEWFILE
+REALFILE="$(mktemp -t pt-real-XXXXXX)"
+trap 'rm -f "$WORK" "$NEXTFILE" "$PREVIEWFILE" "$REALFILE"' EXIT
+export WORK NEXTFILE PREVIEWFILE REALFILE
 
 # ---------------------------------------------------------------------------
-# Step 1: decide the action. Exactly one line on stdout.
+# Step 1: decide the action, and report the slots the agent still owes a body.
+#
+# The decision and the preview scan share one pass over the schedule and one
+# definition of "real body", so the two can never disagree about a post.
+#
+# Also keeps pre-deploy.sh's expected-URL list in step with the essays: the
+# published slug lives in the frontmatter, and a page is built for every post
+# file with a real body, so every such slug must be listed.
 # ---------------------------------------------------------------------------
 node -e '
 const fs = require("fs");
@@ -66,83 +72,81 @@ const today = process.env.TODAY;
 const nextThu = process.env.NEXT_THU;
 const schedPath = path.join(proj, "strategy", "PUBLISH-SCHEDULE.json");
 const sched = JSON.parse(fs.readFileSync(schedPath, "utf8"));
+const branch = require(path.join(proj, "scripts", "publish-branch.js"));
 
-function save() {
+// Every post file with a real body. A page is built for each, so each slug
+// belongs in the expected-URL list; a placeholder stub does not, and its slug
+// is not a published URL.
+const real = fs.readdirSync(path.join(proj, "content", "posts"))
+  .filter(function (f) { return f.endsWith(".md") && branch.bodyOf(proj, f) !== null; });
+// The trailing newline matters: `while read` drops a final line that has no
+// newline, which silently skipped the last post and the last pending slot.
+fs.writeFileSync(process.env.REALFILE, real.length ? real.join("\n") + "\n" : "");
+
+// Slots queued for a future Thursday that still owe a body.
+const pending = sched.posts
+  .filter(function (p) { return p.approved && p.publishDate > today; })
+  .filter(function (p) { return branch.bodyOf(proj, p.file) === null; })
+  .map(function (p) { return ["PENDING_PREVIEW", p.id, p.publishDate, p.file].join(" "); });
+fs.writeFileSync(process.env.PREVIEWFILE, pending.length ? pending.join("\n") + "\n" : "");
+
+// Keep pre-deploy.sh expected-URL list in step with the essays.
+//
+// The list must hold exactly the slugs the build produces: one per post file
+// with a real body. That means adding a missing slug AND dropping a stale one
+// - a renamed post leaves its old slug behind, and the gate then hard-fails on
+// a URL that no longer exists.
+//
+// Entries are replaced in place, never removed and re-appended: several posts
+// are stored under their real slug as the filename, so removing an entry and
+// re-adding it moved it to the end of the array and reordered the whole list.
+function syncExpectedUrls() {
+  const pdPath = path.join(proj, "scripts", "pre-deploy.sh");
+  const lines = fs.readFileSync(pdPath, "utf8").split("\n");
+
+  const wanted = new Set();
+  for (const file of real) {
+    const slug = branch.slugOf(proj, file);
+    if (slug) wanted.add(slug);
+  }
+  const slugOfEntry = function (line) {
+    const m = line.match(/^\s*"(essays\/[^\/]+)\/"\s*$/);
+    return m ? m[1].replace(/^essays\//, "") : null;
+  };
+
+  // Drop entries no post produces any more, keeping the order of the rest.
+  const kept = lines.filter(function (line) {
+    const slug = slugOfEntry(line);
+    return slug === null || wanted.has(slug);
+  });
+
+  // Add any slug the list is missing, at the end, where new essays belong.
+  const present = new Set(kept.map(slugOfEntry).filter(Boolean));
+  for (const file of real) {
+    const slug = branch.slugOf(proj, file);
+    if (!slug || present.has(slug)) continue;
+    present.add(slug);
+    const close = kept.findIndex(function (l) { return l.trim() === ")"; });
+    if (close >= 0) kept.splice(close, 0, "  \"essays/" + slug + "/\"");
+  }
+
+  if (kept.join("\n") !== lines.join("\n")) {
+    fs.writeFileSync(pdPath, kept.join("\n"));
+  }
+}
+
+const decision = branch.decide(sched, proj, today);
+if (decision.action === "BUMPED") {
+  // Due today: bump the schedule date to today.
+  const p = sched.posts.filter(function (x) { return x.id === decision.id; })[0];
+  p.publishDate = today;
   fs.writeFileSync(schedPath, JSON.stringify(sched, null, 2) + "\n");
 }
+if (decision.action === "BUMPED" || decision.action === "SCHEDULED") syncExpectedUrls();
 
-const candidates = sched.posts
-  .filter(function (p) { return p.approved && p.publishDate >= today; })
-  .sort(function (a, b) { return a.publishDate.localeCompare(b.publishDate); });
-
-if (!candidates.length) {
-  // Queue exhausted. The stub is minted by mint_next_slot below; report what
-  // it will be so the agent knows which body to write.
-  const n = Math.max.apply(null, sched.posts.map(function (p) { return p.number; })) + 1;
-  process.stdout.write(["MINT_STUB", "post-" + n, nextThu, "tbd-essay-" + n + ".md"].join(" ") + "\n");
-  process.exit(0);
-}
-
-const p = candidates[0];
-const postPath = path.join(proj, "content", "posts", p.file);
-let body = "";
-let missing = false;
-try {
-  const src = fs.readFileSync(postPath, "utf8");
-  const fmStart = src.indexOf("---") + 3;
-  const fmEnd = src.indexOf("\n---", fmStart);
-  body = fmEnd >= 0 ? src.slice(fmEnd + 4) : "";
-} catch (e) {
-  body = "";
-  missing = true;
-}
-const bodyNorm = body.replace(/\s+/g, " ").trim().toLowerCase();
-if (missing || bodyNorm.startsWith("*placeholder. body to be written before")) {
-  process.stdout.write(["STUB_PENDING", p.id, p.publishDate, p.file].join(" ") + "\n");
-  process.exit(0);
-}
-
-// Seeded ahead of its slot. Bumping it here would publish it a week early and
-// collapse the cadence, so leave the schedule alone. It publishes on its own
-// date.
-if (p.publishDate > today) {
-  process.stdout.write(["SCHEDULED", p.id, p.publishDate, p.file].join(" ") + "\n");
-  process.exit(0);
-}
-
-p.publishDate = today;
-save();
-process.stdout.write(["BUMPED", p.id, p.publishDate, p.file].join(" ") + "\n");
-' > "$WORK"
-
-# Slots queued for a future Thursday whose body still needs writing. The agent
-# writes those during the preview week, so it needs to be told which ones.
-node -e '
-const fs = require("fs");
-const path = require("path");
-const proj = process.env.PROJ;
-const today = process.env.TODAY;
-const schedPath = path.join(proj, "strategy", "PUBLISH-SCHEDULE.json");
-const sched = JSON.parse(fs.readFileSync(schedPath, "utf8"));
-const pending = [];
-for (const p of sched.posts) {
-  if (!p.approved || p.publishDate <= today) continue;
-  let body = "";
-  try {
-    const src = fs.readFileSync(path.join(proj, "content", "posts", p.file), "utf8");
-    const fmStart = src.indexOf("---") + 3;
-    const fmEnd = src.indexOf("\n---", fmStart);
-    body = fmEnd >= 0 ? src.slice(fmEnd + 4) : "";
-  } catch (e) {
-    body = "";
-  }
-  const norm = body.replace(/\s+/g, " ").trim().toLowerCase();
-  if (!norm || norm.startsWith("*placeholder. body to be written before")) {
-    pending.push(["PENDING_PREVIEW", p.id, p.publishDate, p.file].join(" "));
-  }
-}
-fs.writeFileSync(process.env.PREVIEWFILE, pending.join("\n"));
-' >/dev/null
+const date = decision.action === "MINT_STUB" ? nextThu : decision.date;
+fs.writeFileSync(process.env.WORK, [decision.action, decision.id, date, decision.file].join(" ") + "\n");
+'
 
 ACTION="$(awk '{print $1}' "$WORK")"
 TARGET_ID="$(awk '{print $2}' "$WORK")"
@@ -150,19 +154,16 @@ TARGET_DATE="$(awk '{print $3}' "$WORK")"
 TARGET_FILE="$(awk '{print $4}' "$WORK")"
 
 echo "Action: $ACTION | $TARGET_ID | $TARGET_DATE | $TARGET_FILE"
-
-if [ -s "$PREVIEWFILE" ]; then
-  while IFS= read -r line; do
-    [ -n "$line" ] && echo "$line"
-  done < "$PREVIEWFILE"
-fi
+while IFS= read -r line || [ -n "$line" ]; do
+  [ -n "$line" ] && echo "$line"
+done < "$PREVIEWFILE"
 
 # ---------------------------------------------------------------------------
 # Step 2: mint the next slot.
 #
-# A stub is a placeholder and is deliberately NOT committed: the agent writes
-# the real body during the following week and commits it then. Committing a
-# placeholder would publish a live "TBD" page.
+# The stub body is deliberately NOT committed: a committed placeholder would
+# publish a live "TBD" page. The agent writes the real body during the
+# following week and commits it then.
 # ---------------------------------------------------------------------------
 mint_next_slot() {
   node -e '
@@ -212,63 +213,7 @@ fs.writeFileSync(process.env.NEXTFILE, ["NEXT_STUB", stub.id, stub.publishDate, 
 }
 
 # ---------------------------------------------------------------------------
-# Step 3: keep pre-deploy.sh's expected-URL list in step with the post.
-#
-# The published slug lives in the post's frontmatter, so the list entry must
-# use the real slug. Any placeholder-slug entry for the same file is dropped.
-# ---------------------------------------------------------------------------
-sync_expected_url() {
-  POST_FILE="$1" node -e '
-const fs = require("fs");
-const path = require("path");
-const proj = process.env.PROJ;
-const file = process.env.POST_FILE;
-let src = "";
-try {
-  src = fs.readFileSync(path.join(proj, "content", "posts", file), "utf8");
-} catch (e) {
-  process.exit(0);
-}
-const m = src.match(/^permalink:\s*\/essays\/([^\/]+)\//m);
-if (!m) process.exit(0);
-const slug = m[1];
-const stubSlug = file.replace(/\.md$/, "");
-const pdPath = path.join(proj, "scripts", "pre-deploy.sh");
-const pd = fs.readFileSync(pdPath, "utf8");
-
-const stubEntry = "\"essays/" + stubSlug + "/\"";
-const realEntry = "\"essays/" + slug + "/\"";
-
-// Replace in place, never remove-then-append. Several posts are stored under
-// their real slug as the filename, so removing the entry and re-adding it
-// moved it to the end of the list and reordered the whole array.
-const lines = pd.split("\n");
-let out = null;
-for (let i = 0; i < lines.length; i++) {
-  if (lines[i].trim() === stubEntry) {
-    out = out || lines.slice();
-    out[i] = out[i].replace(stubEntry, realEntry);
-    break;
-  }
-}
-if (out === null) {
-  // No placeholder entry. The real slug must already be listed; only insert
-  // it when it is genuinely missing.
-  const present = lines.some(function (l) { return l.trim() === realEntry; });
-  if (!present) {
-    const close = lines.findIndex(function (l) { return l.trim() === ")"; });
-    if (close >= 0) {
-      out = lines.slice();
-      out.splice(close, 0, "  " + realEntry);
-    }
-  }
-}
-if (out !== null) fs.writeFileSync(pdPath, out.join("\n"));
-'
-}
-
-# ---------------------------------------------------------------------------
-# Step 4: build, commit, push.
+# Step 3: build, commit, push.
 # ---------------------------------------------------------------------------
 build_and_gate() {
   echo "Running pre-deploy.sh"
@@ -278,46 +223,35 @@ build_and_gate() {
   fi
 }
 
-# Stage the schedule, the URL list, and every post whose body is real. A
-# freshly minted placeholder stub must never be staged, or it would be
-# published as a live "TBD" page. A real body for a future slot IS staged:
-# that is the preview commit, and it must not be lost.
-# Keep the expected-URL list in step with every essay that has a real body,
-# not just the one being published. A preview body committed on the same tick
-# must reach the list too, or the next build gate misses it. Placeholder stubs
-# are skipped: their slug is a placeholder, not a published URL.
-sync_all_expected_urls() {
-  for f in content/posts/*.md; do
-    [ -f "$f" ] || continue
-    if grep -qi '^\*placeholder\. body to be written before' "$f"; then
-      continue
-    fi
-    sync_expected_url "$(basename "$f")"
-  done
+push() {
+  git push origin main 2>&1 | tail -3
 }
 
+# Commit the schedule entry for a slot so it survives a clean checkout. The
+# placeholder body stays uncommitted.
+commit_slot() {
+  git add strategy/PUBLISH-SCHEDULE.json
+  if ! git diff --cached --quiet; then
+    git commit -m "$1" >/dev/null
+    push
+  fi
+}
+
+# Stage the schedule, the URL list, and every post whose body is real. A
+# freshly minted placeholder stub must never be staged, or it would publish as
+# a live "TBD" page. A real body for a future slot IS staged: that is the
+# preview commit, and it must not be lost.
 stage_target() {
   git add strategy/PUBLISH-SCHEDULE.json scripts/pre-deploy.sh || true
-  for f in content/posts/*.md; do
-    [ -f "$f" ] || continue
-    if grep -qi '^\*placeholder\. body to be written before' "$f"; then
-      continue
-    fi
-    git add "$f" || true
-  done
+  while IFS= read -r f || [ -n "$f" ]; do
+    [ -n "$f" ] && git add "content/posts/$f" || true
+  done < "$REALFILE"
 }
 
 case "$ACTION" in
   MINT_STUB)
     mint_next_slot
-    # Commit the schedule entry for the new slot so it survives a clean
-    # checkout. The placeholder body is deliberately left uncommitted: a
-    # committed stub would publish a live "TBD" page.
-    git add strategy/PUBLISH-SCHEDULE.json
-    if ! git diff --cached --quiet; then
-      git commit -m "schedule: queue post for $NEXT_THU" >/dev/null
-      git push origin main 2>&1 | tail -3
-    fi
+    commit_slot "schedule: queue post for $NEXT_THU"
     echo "Minted stub post for $NEXT_THU — body needs to be written by then."
     exit 0
     ;;
@@ -326,14 +260,13 @@ case "$ACTION" in
     # A real body for a future date. Commit it as a preview so it is on disk,
     # built and reviewable, but leave the date alone: it publishes on its own
     # date, and bumping it here would publish a week early.
-    sync_all_expected_urls
     build_and_gate
     stage_target
     if git diff --cached --quiet; then
       echo "SCHEDULED: $TARGET_ID ($TARGET_FILE) is queued for $TARGET_DATE — already committed as a preview."
     else
       git commit -m "preview: $TARGET_ID body for $TARGET_DATE" >/dev/null
-      git push origin main 2>&1 | tail -3
+      push
       echo "SCHEDULED: $TARGET_ID ($TARGET_FILE) is queued for $TARGET_DATE — committed as a preview, not published early."
     fi
     exit 0
@@ -376,7 +309,6 @@ if not re.search(r'^\s*-\s*post\s*$', src2, flags=re.MULTILINE):
 open(path, 'w').write(src2)
 PY
 
-sync_all_expected_urls
 build_and_gate
 stage_target
 
@@ -390,29 +322,15 @@ if git diff --cached --quiet; then
 else
   git commit -m "weekly publish: bump $TARGET_ID to $TODAY" >/dev/null
 fi
-git push origin main 2>&1 | tail -3
+push
 
-# ---------------------------------------------------------------------------
-# Step 5: keep the queue alive.
-#
-# Publishing consumes the queue, so mint the next slot now. The stub is a
-# placeholder and stays uncommitted; the agent writes its body during the
-# following week.
-# ---------------------------------------------------------------------------
+# Keep the queue alive: publishing consumes it, so mint the next slot now.
 mint_next_slot
 NEXT_LINE="$(cat "$NEXTFILE" 2>/dev/null || true)"
-if [ -n "$NEXT_LINE" ]; then
-  # Commit the new slot's schedule entry so the queue survives a clean
-  # checkout. The placeholder body stays uncommitted.
-  git add strategy/PUBLISH-SCHEDULE.json
-  if ! git diff --cached --quiet; then
-    git commit -m "schedule: queue the next post slot" >/dev/null
-    git push origin main 2>&1 | tail -3
-  fi
-fi
+[ -n "$NEXT_LINE" ] && commit_slot "schedule: queue the next post slot"
 
 # ---------------------------------------------------------------------------
-# Step 6: best-effort live URL verification (max 90s)
+# Step 4: best-effort live URL verification (max 90s)
 # ---------------------------------------------------------------------------
 # Derive the URL from the post's own permalink. The filename (tbd-essay-N.md)
 # is a placeholder — the published slug lives in the frontmatter, so a
@@ -434,7 +352,5 @@ for i in 1 2 3 4 5 6; do
 done
 echo "WARN: live URL still $HTTP after 90s."
 echo "Manual: Netlify dashboard -> Trigger deploy -> Clear cache and deploy"
-if [ -n "$NEXT_LINE" ]; then
-  echo "$NEXT_LINE"
-fi
+[ -n "$NEXT_LINE" ] && echo "$NEXT_LINE"
 exit 0
