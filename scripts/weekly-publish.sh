@@ -234,20 +234,36 @@ if (!m) process.exit(0);
 const slug = m[1];
 const stubSlug = file.replace(/\.md$/, "");
 const pdPath = path.join(proj, "scripts", "pre-deploy.sh");
-let pd = fs.readFileSync(pdPath, "utf8");
+const pd = fs.readFileSync(pdPath, "utf8");
 
-// Drop the placeholder-slug entry for this file, if present.
-pd = pd.split("\n").filter(function (line) {
-  return line.trim() !== "\"essays/" + stubSlug + "/\"";
-}).join("\n");
+const stubEntry = "\"essays/" + stubSlug + "/\"";
+const realEntry = "\"essays/" + slug + "/\"";
 
-if (pd.indexOf("\"essays/" + slug + "/\"") === -1) {
-  pd = pd.replace(
-    /\n(\s*)\)\n(\necho "→ Checking)/,
-    "\n  \"essays/" + slug + "/\"\n$1)\n$2"
-  );
+// Replace in place, never remove-then-append. Several posts are stored under
+// their real slug as the filename, so removing the entry and re-adding it
+// moved it to the end of the list and reordered the whole array.
+const lines = pd.split("\n");
+let out = null;
+for (let i = 0; i < lines.length; i++) {
+  if (lines[i].trim() === stubEntry) {
+    out = out || lines.slice();
+    out[i] = out[i].replace(stubEntry, realEntry);
+    break;
+  }
 }
-fs.writeFileSync(pdPath, pd);
+if (out === null) {
+  // No placeholder entry. The real slug must already be listed; only insert
+  // it when it is genuinely missing.
+  const present = lines.some(function (l) { return l.trim() === realEntry; });
+  if (!present) {
+    const close = lines.findIndex(function (l) { return l.trim() === ")"; });
+    if (close >= 0) {
+      out = lines.slice();
+      out.splice(close, 0, "  " + realEntry);
+    }
+  }
+}
+if (out !== null) fs.writeFileSync(pdPath, out.join("\n"));
 '
 }
 
