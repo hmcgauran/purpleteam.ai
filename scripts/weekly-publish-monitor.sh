@@ -38,6 +38,10 @@
 set -e
 
 PROJ="${PURPLETEAM_HOME:-/Users/hughmcgauran/.openclaw/workspace/purpleteam.ai}"
+if [ ! -d "$PROJ" ]; then
+  echo "FAIL: PURPLETEAM_HOME does not exist: $PROJ" >&2
+  exit 2
+fi
 export PROJ
 
 RESULT="$(node -e '

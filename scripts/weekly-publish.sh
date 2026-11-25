@@ -28,6 +28,12 @@
 set -euo pipefail
 
 PROJ="${PURPLETEAM_HOME:-/Users/hughmcgauran/.openclaw/workspace/purpleteam.ai}"
+# A stale PURPLETEAM_HOME pointing at a directory that no longer exists must
+# fail loudly here, not silently fall back to the real repo.
+if [ ! -d "$PROJ" ]; then
+  echo "FAIL: PURPLETEAM_HOME does not exist: $PROJ" >&2
+  exit 2
+fi
 cd "$PROJ" || { echo "FAIL: could not cd to $PROJ"; exit 2; }
 
 TODAY="${TODAY:-$(date +%Y-%m-%d)}"
