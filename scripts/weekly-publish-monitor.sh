@@ -123,7 +123,7 @@ function fetchHtml(url) {
     }
   }
   const drift = schedDate !== liveDate ? "DRIFT" : "IN-SYNC";
-  const out = [decision.action, decision.target, drift,
+  const out = [decision.action, decision.id, drift,
                "schedule=" + schedDate, "live=" + liveDate].join(" ");
 
   // Sleep only when there is genuinely nothing to do:
