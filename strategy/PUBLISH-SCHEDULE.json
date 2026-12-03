@@ -443,11 +443,15 @@
     {
       "id": "post-35",
       "number": 35,
-      "title": "TBD — Essay #35",
+      "title": "Where the Credentials Are Minted: Purple Teaming the CI/CD Pipeline",
       "file": "tbd-essay-35.md",
       "publishDate": "2026-12-03",
       "approved": true,
       "tags": [
+        "Purple Teaming",
+        "Identity",
+        "Detection Engineering",
+        "Programme Operations",
         "post"
       ]
     }

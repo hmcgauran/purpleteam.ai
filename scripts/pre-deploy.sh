@@ -64,6 +64,7 @@ expected_essays=(
   "essays/the-joins-nobody-owns/"
   "essays/the-principals-that-never-log-in/"
   "essays/the-principals-nobody-watches/"
+  "essays/where-the-credentials-are-minted/"
 )
 
 echo "→ Checking ${#expected_essays[@]} essay URLs"
