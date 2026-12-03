@@ -458,11 +458,15 @@
     {
       "id": "post-36",
       "number": 36,
-      "title": "TBD — Essay #36",
+      "title": "Where the Credentials Land: Artefact Registries, Signing, and the Identities That Consume Them",
       "file": "tbd-essay-36.md",
       "publishDate": "2026-12-10",
       "approved": true,
       "tags": [
+        "Purple Teaming",
+        "Identity",
+        "Detection Engineering",
+        "Programme Operations",
         "post"
       ]
     }
