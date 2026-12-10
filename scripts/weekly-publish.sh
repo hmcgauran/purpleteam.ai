@@ -207,7 +207,7 @@ const body =
   "date: " + nextThu + "\n" +
   "tags:\n" +
   "  - post\n" +
-  "author: Hugh Mc Gauran\n" +
+  "author: Hugh McGauran\n" +
   "excerpt: \"Stub — body to be written before " + nextThu + ".\"\n" +
   "layout: layouts/post.njk\n" +
   "permalink: /essays/" + slug + "/\n" +
