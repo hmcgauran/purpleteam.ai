@@ -473,11 +473,15 @@
     {
       "id": "post-37",
       "number": 37,
-      "title": "TBD — Essay #37",
+      "title": "Where the Artefact Runs: Deploy-Time Identities and the Chain Nobody Signed",
       "file": "tbd-essay-37.md",
       "publishDate": "2026-12-17",
       "approved": true,
       "tags": [
+        "Purple Teaming",
+        "Identity",
+        "Detection Engineering",
+        "Programme Operations",
         "post"
       ]
     }
