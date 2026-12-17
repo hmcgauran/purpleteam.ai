@@ -488,11 +488,15 @@
     {
       "id": "post-38",
       "number": 38,
-      "title": "TBD — Essay #38",
+      "title": "The Identities You Do Not Own: Break-Glass Access and Credentials You Cannot Revoke",
       "file": "tbd-essay-38.md",
       "publishDate": "2026-12-24",
       "approved": true,
       "tags": [
+        "Purple Teaming",
+        "Identity",
+        "Detection Engineering",
+        "Programme Operations",
         "post"
       ]
     }
