@@ -484,6 +484,17 @@
         "Programme Operations",
         "post"
       ]
+    },
+    {
+      "id": "post-38",
+      "number": 38,
+      "title": "TBD — Essay #38",
+      "file": "tbd-essay-38.md",
+      "publishDate": "2026-12-24",
+      "approved": true,
+      "tags": [
+        "post"
+      ]
     }
   ]
 }
